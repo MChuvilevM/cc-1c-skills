@@ -62,7 +62,7 @@ $env:ONEC_DB_TEST_PASSWORD = $credential.Password
 
 ```bash
 read -rsp 'Пароль базы 1С: ' ONEC_DB_TEST_PASSWORD && export ONEC_DB_TEST_PASSWORD
-printf '\\n'
+printf '\n'
 ```
 
 `/db-list add` может спросить имя переменной окружения, но не её значение. Если пользователь ещё не подготовил источник секрета, оставь пароль пустым и подскажи, как добавить ссылку после настройки переменной. То же правило действует для `repository.password` и `extensions[].repository.password`.
