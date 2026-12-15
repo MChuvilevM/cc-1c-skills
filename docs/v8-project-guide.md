@@ -55,7 +55,7 @@
       "server": "srv01",                    // адрес сервера 1С
       "ref": "MyApp_Test",                  // имя базы на сервере
       "user": "Admin",
-      "password": "123",
+      "password": "secret://env/ONEC_TEST_PASSWORD",
       "aliases": ["test", "тест"]
     }
   ],
