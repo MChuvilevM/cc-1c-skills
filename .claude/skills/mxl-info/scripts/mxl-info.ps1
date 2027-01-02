@@ -180,46 +180,70 @@ function Get-CellData {
 	if (-not $row) { return @() }
 
 	$results = @()
+	$columnIndex = 0
+
 	foreach ($cGroup in $row.SelectNodes("d:c", $ns)) {
-		$cell = $cGroup.SelectSingleNode("d:c", $ns)
-		if (-not $cell) { continue }
-
-		$param = $cell.SelectSingleNode("d:parameter", $ns)
-		$detail = $cell.SelectSingleNode("d:detailParameter", $ns)
-		$tl = $cell.SelectSingleNode("d:tl", $ns)
-
-		if ($param) {
-			$entry = @{ Kind = "Parameter"; Value = $param.InnerText }
-			if ($detail) { $entry.Detail = $detail.InnerText }
-			$results += $entry
+		$indexNode = $cGroup.SelectSingleNode("d:i", $ns)
+		if ($indexNode -and $indexNode.InnerText) {
+			$columnIndex = [int]$indexNode.InnerText
 		}
 
-		if ($tl) {
-			$content = $tl.SelectSingleNode("v8:item/v8:content", $ns)
-			if ($content -and $content.InnerText) {
-				$text = $content.InnerText
-				$isTemplate = $text -match '\[.+\]'
+		$cell = $cGroup.SelectSingleNode("d:c", $ns)
+		if ($cell) {
+			$param = $cell.SelectSingleNode("d:parameter", $ns)
+			$detail = $cell.SelectSingleNode("d:detailParameter", $ns)
+			$tl = $cell.SelectSingleNode("d:tl", $ns)
 
-				if ($isTemplate) {
-					# Always extract parameter names from [Param] placeholders
-					# Skip numeric-only like [5] — these are footnote refs in legal forms
-					foreach ($m in [regex]::Matches($text, '\[([^\]]+)\]')) {
-						$val = $m.Groups[1].Value
-						if ($val -notmatch '^\d+$') {
-							$results += @{ Kind = "TemplateParam"; Value = $val }
+			if ($param) {
+				$entry = @{ Kind = "Parameter"; Value = $param.InnerText; Column = $columnIndex }
+				if ($detail) { $entry.Detail = $detail.InnerText }
+				$results += $entry
+			}
+
+			if ($tl) {
+				$content = $tl.SelectSingleNode("v8:item/v8:content", $ns)
+				if ($content -and $content.InnerText) {
+					$text = $content.InnerText
+					$isTemplate = $text -match '\[.+\]'
+
+					if ($isTemplate) {
+						# Always extract parameter names from [Param] placeholders
+						# Skip numeric-only like [5] — these are footnote refs in legal forms
+						foreach ($m in [regex]::Matches($text, '\[([^\]]+)\]')) {
+							$val = $m.Groups[1].Value
+							if ($val -notmatch '^\d+$') {
+								$results += @{ Kind = "TemplateParam"; Value = $val; Column = $columnIndex }
+							}
 						}
+						# Full template text only with -WithText
+						if ($includeText) {
+							$results += @{ Kind = "Template"; Value = $text; Column = $columnIndex }
+						}
+					} elseif ($includeText) {
+						$results += @{ Kind = "Text"; Value = $text; Column = $columnIndex }
 					}
-					# Full template text only with -WithText
-					if ($includeText) {
-						$results += @{ Kind = "Template"; Value = $text }
-					}
-				} elseif ($includeText) {
-					$results += @{ Kind = "Text"; Value = $text }
 				}
 			}
 		}
+
+		# Sparse rows can declare the next column explicitly via <i>.
+		$columnIndex++
 	}
+
 	return $results
+}
+
+function Test-IndexInBounds {
+	param([int]$index, [int]$begin, [int]$end)
+	return (($begin -eq -1 -or $index -ge $begin) -and ($end -eq -1 -or $index -le $end))
+}
+
+function Test-CellInArea {
+	param([int]$rowIndex, [int]$columnIndex, [hashtable]$area)
+	return (
+		(Test-IndexInBounds -index $rowIndex -begin $area.BeginRow -end $area.EndRow) -and
+		(Test-IndexInBounds -index $columnIndex -begin $area.BeginCol -end $area.EndCol)
+	)
 }
 
 function Get-AreaCellData {
@@ -244,6 +268,8 @@ function Get-AreaCellData {
 		if ($rowMap.ContainsKey($r)) {
 			$cells = Get-CellData -rowNode $rowMap[$r] -ns $ns -includeText $includeText
 			foreach ($c in $cells) {
+				if (-not (Test-CellInArea -rowIndex $r -columnIndex $c.Column -area $area)) { continue }
+
 				switch ($c.Kind) {
 					"Parameter" {
 						$params += $c.Value
@@ -267,7 +293,6 @@ $namedAreas = $namedAreas | Sort-Object {
 
 # Collect data for each area
 $areaData = @()
-$coveredRows = @{}
 
 foreach ($area in $namedAreas) {
 	$data = Get-AreaCellData -area $area -rowMap $rowMap -ns $nsMgr -includeText $WithText
@@ -278,36 +303,34 @@ foreach ($area in $namedAreas) {
 		Texts     = $data.Texts
 		Templates = $data.Templates
 	}
-
-	# Track covered rows
-	$sr = $area.BeginRow
-	$er = $area.EndRow
-	if ($sr -ne -1 -and $er -ne -1) {
-		for ($r = $sr; $r -le $er; $r++) {
-			$coveredRows[$r] = $true
-		}
-	}
 }
 
-# Find parameters outside named areas
+# Find content outside the union of named cell areas.
 $outsideParams = @()
 $outsideDetails = @()
 $outsideTexts = @()
 $outsideTemplates = @()
 
 foreach ($r in $rowMap.Keys | Sort-Object) {
-	if (-not $coveredRows.ContainsKey($r)) {
-		$cells = Get-CellData -rowNode $rowMap[$r] -ns $nsMgr -includeText $WithText
-		foreach ($c in $cells) {
-			switch ($c.Kind) {
-				"Parameter" {
-					$outsideParams += $c.Value
-					if ($c.Detail) { $outsideDetails += "$($c.Value)->$($c.Detail)" }
-				}
-				"TemplateParam" { $outsideParams += "$($c.Value) [tpl]" }
-				"Text"      { $outsideTexts += $c.Value }
-				"Template"  { $outsideTemplates += $c.Value }
+	$cells = Get-CellData -rowNode $rowMap[$r] -ns $nsMgr -includeText $WithText
+	foreach ($c in $cells) {
+		$isInNamedArea = $false
+		foreach ($area in $namedAreas) {
+			if (Test-CellInArea -rowIndex $r -columnIndex $c.Column -area $area) {
+				$isInNamedArea = $true
+				break
 			}
+		}
+		if ($isInNamedArea) { continue }
+
+		switch ($c.Kind) {
+			"Parameter" {
+				$outsideParams += $c.Value
+				if ($c.Detail) { $outsideDetails += "$($c.Value)->$($c.Detail)" }
+			}
+			"TemplateParam" { $outsideParams += "$($c.Value) [tpl]" }
+			"Text"          { $outsideTexts += $c.Value }
+			"Template"      { $outsideTemplates += $c.Value }
 		}
 	}
 }

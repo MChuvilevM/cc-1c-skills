@@ -45,9 +45,14 @@ parser.add_argument("-WithText", action="store_true", default=False, help="Inclu
 parser.add_argument("-MaxParams", type=int, default=10, help="Max parameters to show per area")
 parser.add_argument("-Limit", type=int, default=150, help="Max lines to show")
 parser.add_argument("-Offset", type=int, default=0, help="Lines to skip")
-args = ci_parse_args(parser)
+raw_args = sys.argv[1:]
+args = ci_parse_args(parser, raw_args)
 args.Offset = max(0, args.Offset)
-raw_tokens = [a.lower() for a in sys.argv[1:]]
+raw_options = set()
+for token in raw_args:
+    option = token.partition("=")[0].lower()
+    if option in {"-limit", "-offset", "-maxparams"}:
+        raw_options.add(option)
 
 # --- Resolve template path ---
 template_path = args.TemplatePath
@@ -201,41 +206,75 @@ def get_cell_data(row_node, include_text):
         return []
 
     results = []
+    column_index = 0
+
     for c_group in row.findall("d:c", NS):
+        index_node = c_group.find("d:i", NS)
+        if index_node is not None and index_node.text:
+            column_index = int(index_node.text)
+
         cell = c_group.find("d:c", NS)
-        if cell is None:
-            continue
+        if cell is not None:
+            param = cell.find("d:parameter", NS)
+            detail = cell.find("d:detailParameter", NS)
+            tl = cell.find("d:tl", NS)
 
-        param = cell.find("d:parameter", NS)
-        detail = cell.find("d:detailParameter", NS)
-        tl = cell.find("d:tl", NS)
+            if param is not None:
+                entry = {
+                    "Kind": "Parameter",
+                    "Value": param.text or "",
+                    "Column": column_index,
+                }
+                if detail is not None:
+                    entry["Detail"] = detail.text or ""
+                results.append(entry)
 
-        if param is not None:
-            entry = {"Kind": "Parameter", "Value": param.text or ""}
-            if detail is not None:
-                entry["Detail"] = detail.text or ""
-            results.append(entry)
+            if tl is not None:
+                content = tl.find("v8:item/v8:content", NS)
+                if content is not None and content.text:
+                    text = content.text
+                    is_template = bool(re.search(r'\[.+\]', text))
 
-        if tl is not None:
-            content = tl.find("v8:item/v8:content", NS)
-            if content is not None and content.text:
-                text = content.text
-                is_template = bool(re.search(r'\[.+\]', text))
+                    if is_template:
+                        # Extract parameter names from [Param] placeholders
+                        # Skip numeric-only like [5]
+                        for match in re.finditer(r'\[([^\]]+)\]', text):
+                            value = match.group(1)
+                            if not re.match(r'^\d+$', value):
+                                results.append({
+                                    "Kind": "TemplateParam",
+                                    "Value": value,
+                                    "Column": column_index,
+                                })
+                        # Full template text only with -WithText
+                        if include_text:
+                            results.append({
+                                "Kind": "Template",
+                                "Value": text,
+                                "Column": column_index,
+                            })
+                    elif include_text:
+                        results.append({
+                            "Kind": "Text",
+                            "Value": text,
+                            "Column": column_index,
+                        })
 
-                if is_template:
-                    # Extract parameter names from [Param] placeholders
-                    # Skip numeric-only like [5]
-                    for m in re.finditer(r'\[([^\]]+)\]', text):
-                        val = m.group(1)
-                        if not re.match(r'^\d+$', val):
-                            results.append({"Kind": "TemplateParam", "Value": val})
-                    # Full template text only with -WithText
-                    if include_text:
-                        results.append({"Kind": "Template", "Value": text})
-                elif include_text:
-                    results.append({"Kind": "Text", "Value": text})
+        # Sparse rows can declare the next column explicitly via <i>.
+        column_index += 1
 
     return results
+
+
+def is_index_in_bounds(index, begin, end):
+    return (begin == -1 or index >= begin) and (end == -1 or index <= end)
+
+
+def is_cell_in_area(row_index, column_index, area):
+    return (
+        is_index_in_bounds(row_index, area["BeginRow"], area["EndRow"])
+        and is_index_in_bounds(column_index, area["BeginCol"], area["EndCol"])
+    )
 
 
 def get_area_cell_data(area, row_map_ref, include_text):
@@ -255,6 +294,9 @@ def get_area_cell_data(area, row_map_ref, include_text):
         if r in row_map_ref:
             cells = get_cell_data(row_map_ref[r], include_text)
             for c in cells:
+                if not is_cell_in_area(r, c["Column"], area):
+                    continue
+
                 kind = c["Kind"]
                 if kind == "Parameter":
                     params.append(c["Value"])
@@ -280,7 +322,6 @@ named_areas.sort(key=area_sort_key)
 
 # Collect data for each area
 area_data = []
-covered_rows = set()
 
 for area in named_areas:
     data = get_area_cell_data(area, row_map, args.WithText)
@@ -292,34 +333,28 @@ for area in named_areas:
         "Templates": data["Templates"],
     })
 
-    # Track covered rows
-    sr = area["BeginRow"]
-    er = area["EndRow"]
-    if sr != -1 and er != -1:
-        for r in range(sr, er + 1):
-            covered_rows.add(r)
-
-# Find parameters outside named areas
+# Find content outside the union of named cell areas.
 outside_params = []
 outside_details = []
 outside_texts = []
 outside_templates = []
 
 for r in sorted(row_map.keys()):
-    if r not in covered_rows:
-        cells = get_cell_data(row_map[r], args.WithText)
-        for c in cells:
-            kind = c["Kind"]
-            if kind == "Parameter":
-                outside_params.append(c["Value"])
-                if "Detail" in c:
-                    outside_details.append(f"{c['Value']}->{c['Detail']}")
-            elif kind == "TemplateParam":
-                outside_params.append(f"{c['Value']} [tpl]")
-            elif kind == "Text":
-                outside_texts.append(c["Value"])
-            elif kind == "Template":
-                outside_templates.append(c["Value"])
+    for c in get_cell_data(row_map[r], args.WithText):
+        if any(is_cell_in_area(r, c["Column"], area) for area in named_areas):
+            continue
+
+        kind = c["Kind"]
+        if kind == "Parameter":
+            outside_params.append(c["Value"])
+            if "Detail" in c:
+                outside_details.append(f"{c['Value']}->{c['Detail']}")
+        elif kind == "TemplateParam":
+            outside_params.append(f"{c['Value']} [tpl]")
+        elif kind == "Text":
+            outside_texts.append(c["Value"])
+        elif kind == "Template":
+            outside_templates.append(c["Value"])
 
 # --- Counts ---
 merge_count = len(root.findall("d:merge", NS))
@@ -341,11 +376,11 @@ template_name = os.path.basename(os.path.dirname(os.path.dirname(template_path))
 
 if args.Format == "json":
     ignored = []
-    if "-limit" in raw_tokens and args.Limit != 0:
+    if "-limit" in raw_options and args.Limit != 0:
         ignored.append("-Limit")
-    if "-offset" in raw_tokens and args.Offset != 0:
+    if "-offset" in raw_options and args.Offset != 0:
         ignored.append("-Offset")
-    if "-maxparams" in raw_tokens and args.MaxParams != 10:
+    if "-maxparams" in raw_options and args.MaxParams != 10:
         ignored.append("-MaxParams")
     if ignored:
         print(f"[WARN] {'/'.join(ignored)} ignored with -Format json: full JSON is output.", file=sys.stderr)
